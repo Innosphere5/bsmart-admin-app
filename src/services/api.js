@@ -1263,12 +1263,29 @@ export function formatIndianDate(dateInput) {
 }
 
 /**
- * Calculate reopening date based on starting date and number of closure days
+ * Check if a shop closure has expired based on current time
+ */
+export function isShopStatusExpired(status) {
+  if (!status || !status.isClosed) return false;
+  if (!status.reopenDate) return false;
+  const reopenTime = new Date(status.reopenDate).getTime();
+  return !isNaN(reopenTime) && reopenTime <= Date.now();
+}
+
+/**
+ * Calculate reopening date based on starting date and number of closure days.
+ * Ensures the start date is never an expired historical date from the past.
  */
 export function calculateReopenDate(days, startDate = new Date()) {
-  const start = new Date(startDate);
-  const reopen = new Date(start.getTime() + Math.max(1, Number(days) || 1) * 24 * 60 * 60 * 1000);
+  let start = new Date(startDate);
+  // If startDate is invalid or earlier than today, default start to now
+  if (isNaN(start.getTime()) || start.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+    start = new Date();
+  }
+  const numDays = Math.max(1, Number(days) || 1);
+  const reopen = new Date(start.getTime() + numDays * 24 * 60 * 60 * 1000);
   return {
+    startDate: start.toISOString(),
     reopenDate: reopen.toISOString(),
     reopenDateFormatted: formatIndianDate(reopen),
   };
@@ -1305,18 +1322,35 @@ async function fetchShopStatusDirectFromSupabase() {
   try {
     const url = `${SUPABASE_REST_URL}/rest/v1/notifications?id=eq.sys_shop_status&select=message`;
     const res = await fetch(url, {
+      cache: 'no-store',
       headers: {
         apikey: SUPABASE_ANON_KEY,
         Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
       },
     });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0 && data[0].message) {
-        const parsed = JSON.parse(data[0].message);
+        const parsed = typeof data[0].message === 'string' ? JSON.parse(data[0].message) : data[0].message;
         if (parsed && typeof parsed === 'object') {
-          if (parsed.reopenDate && !parsed.reopenDateFormatted) {
-            parsed.reopenDateFormatted = formatIndianDate(parsed.reopenDate);
+          // If reopenDate is in the past, closure has naturally expired
+          if (parsed.reopenDate) {
+            const reopenTime = new Date(parsed.reopenDate).getTime();
+            if (!isNaN(reopenTime) && reopenTime <= Date.now()) {
+              parsed.isClosed = false;
+              parsed.deliveryOrdersClosed = false;
+              parsed.allowOrders = true;
+              parsed.isExpired = true;
+            }
+            if (!parsed.reopenDateFormatted) {
+              parsed.reopenDateFormatted = formatIndianDate(parsed.reopenDate);
+            }
+          }
+          if (parsed.isClosed === false) {
+            parsed.deliveryOrdersClosed = false;
+            parsed.allowOrders = true;
           }
           return parsed;
         }
@@ -1333,32 +1367,42 @@ async function fetchShopStatusDirectFromSupabase() {
  */
 async function saveShopStatusDirectToSupabase(statusData) {
   try {
+    const cleanData = {
+      ...statusData,
+      updatedAt: statusData.updatedAt || new Date().toISOString(),
+    };
+    delete cleanData.isExpired;
+
     const payload = {
       id: 'sys_shop_status',
       order_id: 'SYSTEM',
       type: 'shop_status',
       title: 'Shop Status & Closure Banner',
-      message: JSON.stringify({
-        ...statusData,
-        updatedAt: new Date().toISOString(),
-      }),
+      message: JSON.stringify(cleanData),
       target_role: 'all',
       read: true,
       created_at: new Date().toISOString(),
     };
 
-    const res = await fetch(`${SUPABASE_REST_URL}/rest/v1/notifications`, {
+    const res = await fetch(`${SUPABASE_REST_URL}/rest/v1/notifications?on_conflict=id`, {
       method: 'POST',
       headers: {
         apikey: SUPABASE_ANON_KEY,
         Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
         'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates',
+        Prefer: 'resolution=merge-duplicates,return=representation',
       },
       body: JSON.stringify(payload),
     });
 
-    return res.ok;
+    if (res.ok) {
+      console.log('✅ Shop status synced to Supabase successfully');
+      return true;
+    } else {
+      const errText = await res.text().catch(() => '');
+      console.warn('Supabase shop status save failed:', res.status, errText);
+      return false;
+    }
   } catch (e) {
     console.warn('Direct Supabase shop status save notice:', e.message);
     return false;
@@ -1369,13 +1413,18 @@ async function saveShopStatusDirectToSupabase(statusData) {
  * Fetch Shop Status and Closure Banner settings
  */
 export async function fetchShopStatus() {
-  // 1. Try backend API endpoints
+  // 1. Direct Supabase is the primary authoritative source shared in real time with website
+  const directData = await fetchShopStatusDirectFromSupabase();
+  if (directData) return directData;
+
+  // 2. Try backend API endpoints if Supabase direct is unreachable
   const candidateUrls = getCandidateBaseUrls();
   for (const baseUrl of candidateUrls) {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2500);
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
       const res = await fetch(`${baseUrl}/api/shop-status`, {
+        cache: 'no-store',
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
@@ -1389,10 +1438,6 @@ export async function fetchShopStatus() {
     } catch (e) {}
   }
 
-  // 2. Direct Supabase REST Fallback
-  const directData = await fetchShopStatusDirectFromSupabase();
-  if (directData) return directData;
-
   // 3. Fallback default
   return getDefaultShopStatus();
 }
@@ -1403,38 +1448,61 @@ export async function fetchShopStatus() {
 export async function updateShopStatus(statusData) {
   // Prepare data with calculated real dates
   const current = (await fetchShopStatus()) || getDefaultShopStatus();
+
+  // If toggling closed or updating closure days, ensure startDate is fresh
+  let effStartDate = statusData.startDate || current.startDate;
+  if (!effStartDate || new Date(effStartDate).getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+    effStartDate = new Date().toISOString();
+  }
+
   const merged = {
     ...current,
     ...statusData,
+    startDate: effStartDate,
     updatedAt: new Date().toISOString(),
   };
+  delete merged.isExpired;
 
-  if (merged.reopenDate) {
-    merged.reopenDateFormatted = formatIndianDate(merged.reopenDate);
-  } else if (merged.closureDays) {
-    const calculated = calculateReopenDate(merged.closureDays, merged.startDate || new Date());
-    merged.reopenDate = calculated.reopenDate;
-    merged.reopenDateFormatted = calculated.reopenDateFormatted;
+  if (merged.isClosed === false) {
+    merged.deliveryOrdersClosed = false;
+    merged.allowOrders = true;
+  } else if (merged.isClosed) {
+    if (statusData.reopenDate) {
+      merged.reopenDate = statusData.reopenDate;
+      merged.reopenDateFormatted = formatIndianDate(statusData.reopenDate);
+    } else {
+      const days = Math.max(1, Number(merged.closureDays) || 2);
+      const calculated = calculateReopenDate(days, effStartDate);
+      merged.closureDays = days;
+      merged.reopenDate = calculated.reopenDate;
+      merged.reopenDateFormatted = calculated.reopenDateFormatted;
+    }
   }
 
   // 1. Direct Supabase save (primary, real-time push to website)
   const supabaseSuccess = await saveShopStatusDirectToSupabase(merged);
 
-  // 2. Also notify backend API if available
+  // 2. Notify backend APIs and Next.js website in parallel (fire-and-forget, non-blocking)
   const candidateUrls = getCandidateBaseUrls();
-  for (const baseUrl of candidateUrls) {
-    try {
+  const webUrls = [
+    'http://localhost:3000',
+    `http://${CURRENT_LOCAL_IP}:3000`,
+    'https://bsmartdresses.com',
+  ];
+  const allTargets = Array.from(new Set([...candidateUrls, ...webUrls]));
+
+  Promise.allSettled(
+    allTargets.map((baseUrl) => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3000);
-      await fetch(`${baseUrl}/api/shop-status`, {
+      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      return fetch(`${baseUrl}/api/shop-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(merged),
         signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-    } catch (e) {}
-  }
+      }).finally(() => clearTimeout(timeoutId));
+    })
+  ).catch(() => {});
 
-  return { success: true, shopStatus: merged };
+  return { success: true, shopStatus: merged, synced: supabaseSuccess };
 }

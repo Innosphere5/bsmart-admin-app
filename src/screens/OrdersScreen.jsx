@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -13,6 +13,7 @@ import {
   Platform
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import AdminHeader from '../components/AdminHeader';
 import StatusBadge from '../components/StatusBadge';
@@ -28,6 +29,7 @@ import {
   fetchShopStatus,
   updateShopStatus,
   calculateReopenDate,
+  isShopStatusExpired,
 } from '../services/api';
 
 const STATUS_FILTERS = ['All', 'Pending', 'Accepted', 'Completed', 'Declined', 'Cancelled'];
@@ -69,6 +71,9 @@ export default function OrdersScreen({ navigation }) {
 
   // Shop / Delivery Orders Closure Status
   const [shopStatus, setShopStatus] = useState(null);
+  const isTogglingRef = useRef(false);
+  const lastLocalToggleAtRef = useRef(0);
+  const latestShopUpdatedAtRef = useRef(0);
 
   const loadOrdersData = async () => {
     try {
@@ -89,8 +94,12 @@ export default function OrdersScreen({ navigation }) {
         const unread = notifs.filter((n) => !n.read).length;
         setUnreadCount(unread);
       }
-      if (status) {
-        setShopStatus(status);
+      if (status && !isTogglingRef.current && Date.now() - lastLocalToggleAtRef.current > 3000) {
+        const incomingTs = status.updatedAt ? new Date(status.updatedAt).getTime() : 0;
+        if (!incomingTs || incomingTs >= latestShopUpdatedAtRef.current) {
+          if (incomingTs) latestShopUpdatedAtRef.current = incomingTs;
+          setShopStatus(status);
+        }
       }
     } catch (err) {
       console.warn('Error fetching orders / notifications:', err);
@@ -99,7 +108,14 @@ export default function OrdersScreen({ navigation }) {
     }
   };
 
-  const isDeliveryOrdersClosed = Boolean(
+  useFocusEffect(
+    useCallback(() => {
+      loadOrdersData();
+    }, [])
+  );
+
+  const hasExpired = isShopStatusExpired(shopStatus);
+  const isDeliveryOrdersClosed = !hasExpired && Boolean(
     shopStatus?.isClosed ||
     shopStatus?.deliveryOrdersClosed ||
     shopStatus?.allowOrders === false
@@ -116,9 +132,12 @@ export default function OrdersScreen({ navigation }) {
             text: 'Yes, Close Orders',
             style: 'destructive',
             onPress: async () => {
+              if (isTogglingRef.current) return;
+              isTogglingRef.current = true;
+              lastLocalToggleAtRef.current = Date.now();
               setActionLoading(true);
               try {
-                const days = 2;
+                const days = shopStatus?.closureDays > 0 ? shopStatus.closureDays : 2;
                 const now = new Date();
                 const calc = calculateReopenDate(days, now);
                 const payload = {
@@ -129,23 +148,29 @@ export default function OrdersScreen({ navigation }) {
                   startDate: now.toISOString(),
                   reopenDate: calc.reopenDate,
                   reopenDateFormatted: calc.reopenDateFormatted,
-                  bannerTitle: 'Online Order Processing Paused',
+                  bannerTitle: shopStatus?.bannerTitle || 'Online Order Processing Paused',
                   bannerMessage:
+                    shopStatus?.bannerMessage ||
                     'We are currently not processing any online orders, Please revisit our website after a few business days.',
                   showPopup: true,
                   showTopBanner: true,
                 };
                 const res = await updateShopStatus(payload);
                 if (res?.success) {
+                  lastLocalToggleAtRef.current = Date.now();
+                  if (res.shopStatus?.updatedAt) {
+                    latestShopUpdatedAtRef.current = new Date(res.shopStatus.updatedAt).getTime();
+                  }
                   setShopStatus(res.shopStatus);
                   Alert.alert(
                     '🔴 Delivery Orders Closed',
-                    'Website is now locked to show ONLY the single closure notice page: "We are currently not processing any online orders, Please revisit our website after a few business days."'
+                    `Website is now locked for ${days} days (Reopening on ${calc.reopenDateFormatted}). Showing ONLY the single closure notice page.`
                   );
                 }
               } catch (e) {
                 Alert.alert('Error', 'Failed to close delivery orders: ' + e.message);
               } finally {
+                isTogglingRef.current = false;
                 setActionLoading(false);
               }
             },
@@ -162,6 +187,9 @@ export default function OrdersScreen({ navigation }) {
             text: 'Yes, Reopen Store',
             style: 'default',
             onPress: async () => {
+              if (isTogglingRef.current) return;
+              isTogglingRef.current = true;
+              lastLocalToggleAtRef.current = Date.now();
               setActionLoading(true);
               try {
                 const res = await updateShopStatus({
@@ -170,6 +198,10 @@ export default function OrdersScreen({ navigation }) {
                   allowOrders: true,
                 });
                 if (res?.success) {
+                  lastLocalToggleAtRef.current = Date.now();
+                  if (res.shopStatus?.updatedAt) {
+                    latestShopUpdatedAtRef.current = new Date(res.shopStatus.updatedAt).getTime();
+                  }
                   setShopStatus(res.shopStatus);
                   Alert.alert(
                     '🟢 Store Reopened',
@@ -179,6 +211,7 @@ export default function OrdersScreen({ navigation }) {
               } catch (e) {
                 Alert.alert('Error', 'Failed to reopen delivery orders: ' + e.message);
               } finally {
+                isTogglingRef.current = false;
                 setActionLoading(false);
               }
             },
@@ -239,6 +272,17 @@ export default function OrdersScreen({ navigation }) {
             setOrders((prev) => prev.filter((o) => String(o.id) !== delId && String(o.orderNumber) !== delId));
             setSelectedOrder((prev) => (prev && (String(prev.id) === delId || String(prev.orderNumber) === delId) ? null : prev));
             loadOrdersData();
+          } catch (err) {}
+        });
+
+        eventSource.addEventListener('shop_status_updated', (e) => {
+          try {
+            const updatedStatus = JSON.parse(e.data);
+            const incomingTs = updatedStatus?.updatedAt ? new Date(updatedStatus.updatedAt).getTime() : 0;
+            if (!incomingTs || incomingTs >= latestShopUpdatedAtRef.current) {
+              if (incomingTs) latestShopUpdatedAtRef.current = incomingTs;
+              setShopStatus(updatedStatus);
+            }
           } catch (err) {}
         });
 
@@ -465,6 +509,25 @@ export default function OrdersScreen({ navigation }) {
           )}
         </View>
 
+        {/* Financials & Analytics Quick Hub */}
+        <Pressable
+          style={styles.analyticsShortcutRow}
+          onPress={() => navigation?.navigate('Analytics')}
+        >
+          <View style={styles.analyticsShortcutLeft}>
+            <View style={styles.analyticsShortcutIcon}>
+              <Ionicons name="bar-chart" size={14} color={colors.navy} />
+            </View>
+            <Text style={styles.analyticsShortcutText} numberOfLines={1}>
+              Financials: Delivered − Cancelled Reconciliation
+            </Text>
+          </View>
+          <View style={styles.analyticsShortcutRight}>
+            <Text style={styles.analyticsShortcutAction}>View Analytics</Text>
+            <Ionicons name="chevron-forward" size={13} color={colors.navy} />
+          </View>
+        </Pressable>
+
         {/* Status Filter Horizontal Pills */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterRow}>
           {STATUS_FILTERS.map((filter) => {
@@ -502,12 +565,12 @@ export default function OrdersScreen({ navigation }) {
               const orderNum = order.orderNumber || order.id || '#BS0000';
               const customerName = order.customerName || order.customer || 'Customer';
               const price = `₹${order.totalAmount || order.price || 0}`;
-              const dateStr = new Date(order.createdAt || Date.now()).toLocaleDateString('en-IN', {
-                month: 'short',
-                day: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit'
-              });
+              const orderDate = new Date(order.createdAt || Date.now());
+              const dayStr = String(orderDate.getDate()).padStart(2, '0');
+              const monthStr = String(orderDate.getMonth() + 1).padStart(2, '0');
+              const yearStr = orderDate.getFullYear();
+              const timeStr = isNaN(orderDate.getTime()) ? '' : orderDate.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+              const dateStr = `${dayStr}/${monthStr}/${yearStr}${timeStr ? ` • ${timeStr}` : ''}`;
               const itemsCount = order.itemsCount || (order.items ? order.items.length : 1);
               const isCompleted = order.userCompleted || order.status === 'completed';
 
@@ -1224,6 +1287,57 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 14,
     color: colors.textPrimary,
+  },
+  analyticsShortcutRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.card,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    paddingHorizontal: spacing.md,
+    paddingVertical: 10,
+    marginBottom: spacing.md,
+    shadowColor: '#1E293B',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.04,
+    shadowRadius: 2,
+    elevation: 1,
+  },
+  analyticsShortcutLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  analyticsShortcutIcon: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: colors.navySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  analyticsShortcutText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.navy,
+    flex: 1,
+  },
+  analyticsShortcutRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    backgroundColor: colors.navySoft,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radii.xs,
+  },
+  analyticsShortcutAction: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: colors.navy,
   },
   filterRow: {
     flexDirection: 'row',

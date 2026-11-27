@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, radii, spacing, typography } from '../theme/colors';
 import {
@@ -19,6 +20,7 @@ import {
   formatIndianDate,
   calculateReopenDate,
   getDefaultShopStatus,
+  isShopStatusExpired,
 } from '../services/api';
 
 export default function StoreClosureScreen({ navigation }) {
@@ -44,29 +46,42 @@ export default function StoreClosureScreen({ navigation }) {
   const [showPopup, setShowPopup] = useState(true);
   const [showTopBanner, setShowTopBanner] = useState(true);
 
-  // Load existing status from Supabase/Backend
-  const loadStatus = async () => {
-    setLoading(true);
+  // Load existing status from Supabase/Backend with expiration awareness
+  const loadStatus = useCallback(async () => {
     try {
       const data = await fetchShopStatus();
       if (data) {
-        const closed = Boolean(data.isClosed || data.deliveryOrdersClosed || data.allowOrders === false);
+        const hasExpired = isShopStatusExpired(data);
+        const closed = Boolean((data.isClosed || data.deliveryOrdersClosed) && !hasExpired);
         setIsClosed(closed);
-        setDeliveryOrdersClosed(Boolean(data.deliveryOrdersClosed || closed));
-        const days = Number(data.closureDays) || 2;
-        setClosureDays(days);
-        setStartDate(data.startDate || new Date().toISOString());
+        setDeliveryOrdersClosed(Boolean(data.deliveryOrdersClosed && !hasExpired));
 
-        const targetReopen = data.reopenDate || new Date(Date.now() + days * 86400000).toISOString();
-        setReopenDate(targetReopen);
-        setReopenDateFormatted(data.reopenDateFormatted || formatIndianDate(targetReopen));
+        const days = Math.max(1, Number(data.closureDays) || 2);
+        setClosureDays(days);
+
+        // If expired or start date is in the past, reset startDate to now
+        const isStartInPast = !data.startDate || new Date(data.startDate).getTime() < Date.now() - 24 * 60 * 60 * 1000;
+        const effectiveStart = (!closed || hasExpired || isStartInPast) ? new Date().toISOString() : data.startDate;
+        setStartDate(effectiveStart);
+
+        let targetReopen = data.reopenDate;
+        if (!targetReopen || hasExpired || isStartInPast) {
+          const calc = calculateReopenDate(days, effectiveStart);
+          targetReopen = calc.reopenDate;
+          setReopenDate(targetReopen);
+          setReopenDateFormatted(calc.reopenDateFormatted);
+        } else {
+          setReopenDate(targetReopen);
+          setReopenDateFormatted(data.reopenDateFormatted || formatIndianDate(targetReopen));
+        }
 
         setBannerTitle(data.bannerTitle || 'Online Order Processing Paused');
         setBannerMessage(
           data.bannerMessage ||
             'We are currently not processing any online orders, Please revisit our website after a few business days.'
         );
-        setAllowOrders(data.allowOrders !== false && !closed);
+        // If closed, preserve allowOrders setting; if open, default allowOrders to true
+        setAllowOrders(closed ? Boolean(data.allowOrders) : true);
         setShowPopup(data.showPopup !== false);
         setShowTopBanner(data.showTopBanner !== false);
       }
@@ -75,20 +90,28 @@ export default function StoreClosureScreen({ navigation }) {
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadStatus();
   }, []);
+
+  // Reload status whenever this screen comes into focus
+  useFocusEffect(
+    useCallback(() => {
+      loadStatus();
+    }, [loadStatus])
+  );
 
   // Update dates when days change
   const handleDaysChange = (newDays, updateText = true) => {
     const days = Math.max(1, parseInt(newDays, 10) || 1);
     setClosureDays(days);
 
-    const start = startDate ? new Date(startDate) : new Date();
-    const calculated = calculateReopenDate(days, start);
+    // If startDate is in the past or missing, reset to now
+    let start = startDate ? new Date(startDate) : new Date();
+    if (isNaN(start.getTime()) || start.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+      start = new Date();
+      setStartDate(start.toISOString());
+    }
 
+    const calculated = calculateReopenDate(days, start);
     setReopenDate(calculated.reopenDate);
     setReopenDateFormatted(calculated.reopenDateFormatted);
 
@@ -110,9 +133,17 @@ export default function StoreClosureScreen({ navigation }) {
   const handleToggleClosed = (val) => {
     setIsClosed(val);
     setDeliveryOrdersClosed(val);
-    setAllowOrders(!val);
-    if (val && closureDays <= 0) {
-      handleDaysChange(2, true);
+
+    if (val) {
+      // When turning ON, always start from TODAY with fresh calculated reopen date
+      const now = new Date();
+      setStartDate(now.toISOString());
+      const days = closureDays > 0 ? closureDays : 2;
+      setClosureDays(days);
+      const calculated = calculateReopenDate(days, now);
+      setReopenDate(calculated.reopenDate);
+      setReopenDateFormatted(calculated.reopenDateFormatted);
+      setBannerTitle(`Delivery Orders Paused for ${days} ${days === 1 ? 'Day' : 'Days'}`);
     }
   };
 
@@ -128,18 +159,22 @@ export default function StoreClosureScreen({ navigation }) {
   const handleSave = async () => {
     setSaving(true);
     try {
+      // Ensure start date is fresh if closing
+      const effectiveStart = isClosed ? (startDate || new Date().toISOString()) : startDate;
+      const calculated = isClosed ? calculateReopenDate(closureDays, effectiveStart) : null;
+
       const payload = {
         isClosed,
-        deliveryOrdersClosed: isClosed || !allowOrders,
+        deliveryOrdersClosed: Boolean(isClosed && !allowOrders),
         closureDays,
-        startDate,
-        reopenDate,
-        reopenDateFormatted,
+        startDate: effectiveStart,
+        reopenDate: isClosed ? (calculated?.reopenDate || reopenDate) : reopenDate,
+        reopenDateFormatted: isClosed ? (calculated?.reopenDateFormatted || reopenDateFormatted) : reopenDateFormatted,
         bannerTitle: bannerTitle.trim() || 'Online Order Processing Paused',
         bannerMessage:
           bannerMessage.trim() ||
           'We are currently not processing any online orders, Please revisit our website after a few business days.',
-        allowOrders: !isClosed && allowOrders,
+        allowOrders: Boolean(allowOrders),
         showPopup,
         showTopBanner,
       };
@@ -147,9 +182,11 @@ export default function StoreClosureScreen({ navigation }) {
       const res = await updateShopStatus(payload);
       if (res && res.success) {
         Alert.alert(
-          isClosed ? '🔴 Delivery Orders Closed!' : '🟢 Store is Open!',
+          isClosed ? '🔴 Delivery Closure Active' : '🟢 Store is Open!',
           isClosed
-            ? `Delivery orders are CLOSED for ${closureDays} days (Reopening on ${reopenDateFormatted}). The website is now LOCKED to display only the single notice page: "We are currently not processing any online orders, Please revisit our website after a few business days."`
+            ? allowOrders
+              ? `Store closed for ${closureDays} days (Reopening on ${payload.reopenDateFormatted}). Customers CAN still place online orders with delay notices shown on banner, cart, and checkout.`
+              : `Delivery orders are CLOSED for ${closureDays} days (Reopening on ${payload.reopenDateFormatted}). Website is now LOCKED to display ONLY the single notice page.`
             : 'Store marked as OPEN. The single closure page is removed, and the full website catalog and checkout are live for customers.'
         );
       } else {
@@ -315,7 +352,17 @@ export default function StoreClosureScreen({ navigation }) {
             </Pressable>
 
             <View style={styles.currentDaysBox}>
-              <Text style={styles.currentDaysNumber}>{closureDays}</Text>
+              <TextInput
+                style={styles.currentDaysInput}
+                value={String(closureDays)}
+                keyboardType="numeric"
+                onChangeText={(txt) => {
+                  const cleaned = txt.replace(/[^0-9]/g, '');
+                  if (cleaned) {
+                    handleDaysChange(parseInt(cleaned, 10), true);
+                  }
+                }}
+              />
               <Text style={styles.currentDaysLabel}>DAYS</Text>
             </View>
 
@@ -339,6 +386,8 @@ export default function StoreClosureScreen({ navigation }) {
               { label: '3 Days', days: 3 },
               { label: '5 Days', days: 5 },
               { label: '1 Week', days: 7 },
+              { label: '10 Days', days: 10 },
+              { label: '2 Weeks', days: 14 },
             ].map((chip) => {
               const isSelected = closureDays === chip.days;
               return (
@@ -744,6 +793,14 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '800',
     color: colors.navy,
+  },
+  currentDaysInput: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.navy,
+    textAlign: 'center',
+    minWidth: 40,
+    padding: 0,
   },
   currentDaysLabel: {
     fontSize: 9,

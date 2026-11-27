@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,6 +10,7 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import StatusBadge from '../components/StatusBadge';
 import { overviewMetrics, recentOrders } from '../data/mockData';
@@ -21,6 +22,7 @@ import {
   updateShopStatus,
   calculateReopenDate,
   formatIndianDate,
+  isShopStatusExpired,
 } from '../services/api';
 import { manualCheckForUpdate } from '../services/updateService';
 
@@ -31,6 +33,9 @@ export default function OverviewScreen({ navigation }) {
   const [pendingOrdersCount, setPendingOrdersCount] = useState(0);
   const [shopStatus, setShopStatus] = useState(null);
   const [isTogglingShop, setIsTogglingShop] = useState(false);
+  const isTogglingRef = useRef(false);
+  const lastLocalToggleAtRef = useRef(0);
+  const latestShopUpdatedAtRef = useRef(0);
 
   const loadLiveMetrics = async () => {
     try {
@@ -55,8 +60,13 @@ export default function OverviewScreen({ navigation }) {
         setPendingOrdersCount(pending);
       }
 
-      if (status) {
-        setShopStatus(status);
+      // Guard against stale polling responses overwriting an active or just-completed toggle
+      if (status && !isTogglingRef.current && Date.now() - lastLocalToggleAtRef.current > 3000) {
+        const incomingTs = status.updatedAt ? new Date(status.updatedAt).getTime() : 0;
+        if (!incomingTs || incomingTs >= latestShopUpdatedAtRef.current) {
+          if (incomingTs) latestShopUpdatedAtRef.current = incomingTs;
+          setShopStatus(status);
+        }
       }
     } catch (err) {
       console.error('Error fetching overview metrics:', err);
@@ -69,13 +79,23 @@ export default function OverviewScreen({ navigation }) {
     return () => clearInterval(interval);
   }, []);
 
+  // Reload when screen gains focus
+  useFocusEffect(
+    useCallback(() => {
+      loadLiveMetrics();
+    }, [])
+  );
+
   const handleQuickToggleShop = async (newVal) => {
+    if (isTogglingRef.current) return;
+    isTogglingRef.current = true;
+    lastLocalToggleAtRef.current = Date.now();
     setIsTogglingShop(true);
     try {
       let updatePayload;
       if (newVal) {
-        // Turning ON: default to 2 days closed from now
-        const days = 2;
+        // Turning ON: start from TODAY
+        const days = shopStatus?.closureDays > 0 ? shopStatus.closureDays : 2;
         const now = new Date();
         const calculated = calculateReopenDate(days, now);
         updatePayload = {
@@ -86,8 +106,9 @@ export default function OverviewScreen({ navigation }) {
           startDate: now.toISOString(),
           reopenDate: calculated.reopenDate,
           reopenDateFormatted: calculated.reopenDateFormatted,
-          bannerTitle: 'Online Order Processing Paused',
+          bannerTitle: shopStatus?.bannerTitle || 'Online Order Processing Paused',
           bannerMessage:
+            shopStatus?.bannerMessage ||
             'We are currently not processing any online orders, Please revisit our website after a few business days.',
           showPopup: true,
           showTopBanner: true,
@@ -103,22 +124,32 @@ export default function OverviewScreen({ navigation }) {
 
       const res = await updateShopStatus(updatePayload);
       if (res && res.success) {
+        lastLocalToggleAtRef.current = Date.now();
+        if (res.shopStatus?.updatedAt) {
+          latestShopUpdatedAtRef.current = new Date(res.shopStatus.updatedAt).getTime();
+        }
         setShopStatus(res.shopStatus);
         Alert.alert(
           newVal ? '🔴 Delivery Orders Closed' : '🟢 Delivery Orders Reopened',
           newVal
-            ? `Delivery orders CLOSED! Website is locked showing ONLY the single notice page: "We are currently not processing any online orders, Please revisit our website after a few business days."`
+            ? `Delivery orders CLOSED for ${updatePayload.closureDays} days (Reopening on ${updatePayload.reopenDateFormatted})! Website is locked showing ONLY the single notice page.`
             : 'Delivery orders reopened. The entire website is now live and accepting orders.'
         );
       }
     } catch (e) {
       Alert.alert('Error', 'Failed to update shop status: ' + e.message);
     } finally {
+      isTogglingRef.current = false;
       setIsTogglingShop(false);
     }
   };
 
-  const isClosed = Boolean(shopStatus?.isClosed || shopStatus?.deliveryOrdersClosed || shopStatus?.allowOrders === false);
+  const hasExpired = isShopStatusExpired(shopStatus);
+  const isClosed = !hasExpired && Boolean(shopStatus?.isClosed || shopStatus?.deliveryOrdersClosed || shopStatus?.allowOrders === false);
+  const isDeliveryLocked = !hasExpired && Boolean(
+    (shopStatus?.isClosed && shopStatus?.allowOrders === false) ||
+    (shopStatus?.deliveryOrdersClosed && shopStatus?.allowOrders === false)
+  );
   const reopenFormatted = shopStatus?.reopenDateFormatted || 'Saturday, 10 Oct 2026';
 
   return (
@@ -155,13 +186,19 @@ export default function OverviewScreen({ navigation }) {
                   <Text style={styles.storeStatusHeading}>Delivery Orders:</Text>
                   <View style={[styles.pillBadge, isClosed ? styles.pillClosed : styles.pillOpen]}>
                     <Text style={[styles.pillText, isClosed ? styles.pillTextClosed : styles.pillTextOpen]}>
-                      {isClosed ? 'CLOSED (WEBSITE LOCKED)' : 'OPEN & TAKING ORDERS'}
+                      {isDeliveryLocked
+                        ? 'CLOSED (WEBSITE LOCKED)'
+                        : isClosed
+                        ? 'CLOSED (ORDERS QUEUED)'
+                        : 'OPEN & TAKING ORDERS'}
                     </Text>
                   </View>
                 </View>
                 <Text style={styles.storeStatusSubtext}>
-                  {isClosed
+                  {isDeliveryLocked
                     ? `Website shows single notice page • Reopening ${reopenFormatted}`
+                    : isClosed
+                    ? `Delay banner shown • Orders queued until ${reopenFormatted}`
                     : 'Taking online orders. Tap toggle to close delivery orders and lock site.'}
                 </Text>
               </View>
@@ -213,7 +250,39 @@ export default function OverviewScreen({ navigation }) {
           >
             <Text style={styles.secondaryBtnText}>View Orders</Text>
           </Pressable>
+
+          <Pressable
+            style={styles.analyticsQuickBtn}
+            onPress={() => navigation?.navigate('Analytics')}
+          >
+            <Ionicons name="stats-chart" size={16} color={colors.navy} />
+            <Text style={styles.analyticsQuickBtnText}>Orders Summary</Text>
+          </Pressable>
         </View>
+
+        {/* Orders Summary Hub Card */}
+        <Pressable
+          style={styles.analyticsHubCard}
+          onPress={() => navigation?.navigate('Analytics')}
+        >
+          <View style={styles.analyticsHubHeader}>
+            <View style={styles.analyticsHubIconCircle}>
+              <Ionicons name="stats-chart" size={20} color={colors.navy} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <View style={styles.analyticsBadgeRow}>
+                <Text style={styles.analyticsHubTitle}>Orders Summary & Report</Text>
+                <View style={styles.analyticsPill}>
+                  <Text style={styles.analyticsPillText}>SUMMARY</Text>
+                </View>
+              </View>
+              <Text style={styles.analyticsHubSub}>
+                Total Orders • Cancelled • Successfully Delivered
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={colors.navy} />
+          </View>
+        </Pressable>
 
         {/* 2x2 Metric Cards Grid */}
         <View style={styles.gridContainer}>
@@ -604,6 +673,77 @@ const styles = StyleSheet.create({
     color: colors.navy,
     flex: 1,
     marginLeft: 6,
+  },
+  analyticsQuickBtn: {
+    backgroundColor: colors.navySoft,
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderRadius: radii.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  analyticsQuickBtnText: {
+    color: colors.navy,
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  analyticsHubCard: {
+    backgroundColor: colors.card,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: '#C7D2FE',
+    padding: spacing.md,
+    marginBottom: spacing.lg,
+    shadowColor: '#1E293B',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    elevation: 2,
+  },
+  analyticsHubHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  analyticsHubIconCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: colors.navySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  analyticsBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  analyticsHubTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.navy,
+  },
+  analyticsPill: {
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radii.xs,
+  },
+  analyticsPillText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#15803D',
+    letterSpacing: 0.5,
+  },
+  analyticsHubSub: {
+    fontSize: 11.5,
+    color: colors.textSecondary,
+    marginTop: 2,
   },
 });
 
