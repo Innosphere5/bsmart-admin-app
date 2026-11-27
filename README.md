@@ -91,21 +91,21 @@
 flowchart TB
     subgraph MobileApp["bsmart-admin-app (Expo / React Native)"]
         Nav["AppNavigator + CustomTabBar"]
-        Screens["Screens<br/>(Overview, Orders, StoreClosure, Inventory, Masters, Analytics)"]
-        ApiLayer["src/services/api.js<br/>(Direct Supabase REST + Multi-Candidate Backend Router)"]
-        OTA["src/services/updateService.js<br/>(expo-updates OTA)"]
+        Screens["Screens: Overview, Orders, StoreClosure, Inventory, Masters, Analytics"]
+        ApiLayer["api.js: Direct Supabase REST + Multi-Candidate Backend Router"]
+        OTA["updateService.js: expo-updates OTA"]
     end
 
     subgraph Cloud["Cloud & Backend Infrastructure"]
-        SB[("Supabase PostgreSQL<br/>(products, orders, notifications)")]
-        Backend["admin-app-backend<br/>(Express API, Cloudinary Upload, PDFKit, SSE)"]
-        Website["b-smart-website<br/>(Next.js Storefront)"]
+        SB[("Supabase PostgreSQL (products, orders, notifications)")]
+        Backend["admin-app-backend (Express API, Cloudinary, PDFKit, SSE)"]
+        Website["b-smart-website (Next.js Storefront)"]
         EAS["Expo EAS Update CDN"]
     end
 
     Nav --> Screens --> ApiLayer
     Screens --> OTA <--> EAS
-    ApiLayer <-->|"Primary REST + ?on_conflict=id"| SB
+    ApiLayer <-->|"Primary REST + on_conflict=id"| SB
     ApiLayer -->|"Parallel Mirror & Upload/PDF"| Backend
     ApiLayer -.->|"Non-blocking Cache Sync"| Website
     Backend <--> SB
@@ -125,20 +125,20 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant Admin as Admin Toggle (Overview / Orders / StoreClosure)
-    participant API as api.js (updateShopStatus)
-    participant DB as Supabase (notifications: sys_shop_status)
-    participant Mirrors as Express Backend & Website API
+    participant Admin as Admin Toggle
+    participant API as api.js
+    participant DB as Supabase DB
+    participant Mirrors as Express & Website APIs
 
-    Admin->>Admin: Lock isTogglingRef & record lastLocalToggleAtRef
-    Admin->>API: updateShopStatus(payload + fresh startDate/reopenDate)
-    API->>DB: POST /rest/v1/notifications?on_conflict=id (updatedAt = T1)
+    Admin->>Admin: Lock toggle ref and record timestamp
+    Admin->>API: updateShopStatus with fresh dates
+    API->>DB: Upsert sys_shop_status (updatedAt = T1)
     par Non-blocking Fan-Out
         API-->>Mirrors: POST /api/shop-status (updatedAt = T1)
-        Mirrors->>Mirrors: Ignore if DB updatedAt > T1; else broadcast SSE
+        Mirrors->>Mirrors: Skip stale write if DB newer, or broadcast SSE
     end
     API-->>Admin: Return synced shopStatus (T1)
-    Admin->>Admin: Release lock; polling ignores responses older than T1
+    Admin->>Admin: Release lock and ignore polls older than T1
 ```
 
 ---
